@@ -46,6 +46,7 @@
 #include "ai_audio.h"
 #include "reset_netcfg.h"
 #include "app_system_info.h"
+#include "tal_uart.h"
 
 /* Tuya device handle */
 tuya_iot_client_t ai_client;
@@ -56,7 +57,119 @@ tuya_iot_client_t ai_client;
 
 #define DPID_VOLUME 106
 
+// 串口通信配置
+#define UART_MCU_PORT TUYA_UART_NUM_1  // ESP32平台UART1使用GPIO17(TXD)/GPIO18(RXD)
+#define UART_BUFFER_SIZE 256
+
+// 涂鸦串口协议定义
+#define TUYA_PROTOCOL_HEADER1 0x55
+#define TUYA_PROTOCOL_HEADER2 0xAA
+#define TUYA_PROTOCOL_VERSION 0x00
+#define TUYA_CMD_DP_SEND      0x06
+#define TUYA_CMD_DP_REPORT    0x07
+
+// DP数据类型定义
+#define DP_TYPE_BOOL  0x01
+#define DP_TYPE_VALUE 0x02
+#define DP_TYPE_ENUM  0x04
+
 static uint8_t _need_reset = 0;
+
+/**
+ * @brief 初始化MCU通信串口
+ */
+static OPERATE_RET mcu_uart_init(void)
+{
+    TAL_UART_CFG_T uart_cfg = {0};
+    uart_cfg.base_cfg.baudrate = 9600;
+    uart_cfg.base_cfg.databits = TUYA_UART_DATA_LEN_8BIT;
+    uart_cfg.base_cfg.parity = TUYA_UART_PARITY_TYPE_NONE;
+    uart_cfg.base_cfg.stopbits = TUYA_UART_STOP_LEN_1BIT;
+    uart_cfg.rx_buffer_size = UART_BUFFER_SIZE;
+    uart_cfg.open_mode = O_BLOCK;
+
+    OPERATE_RET ret = tal_uart_init(UART_MCU_PORT, &uart_cfg);
+    if (ret != OPRT_OK) {
+        PR_ERR("MCU UART init failed: %d", ret);
+        return ret;
+    }
+
+    PR_INFO("MCU UART initialized successfully on port %d", UART_MCU_PORT);
+    PR_INFO("ESP32 platform: UART1 automatically configured with GPIO17(TXD) and GPIO18(RXD)");
+    return OPRT_OK;
+}
+
+/**
+ * @brief 计算校验和
+ */
+static uint8_t calculate_checksum(const uint8_t *data, uint16_t len)
+{
+    uint32_t sum = 0;
+    for (uint16_t i = 0; i < len; i++) {
+        sum += data[i];
+    }
+    return (uint8_t)(sum & 0xFF);
+}
+
+
+/**
+ * @brief 发送涂鸦协议数据到MCU
+ */
+static OPERATE_RET send_tuya_protocol_to_mcu(uint8_t dp_id, uint8_t dp_type, const uint8_t *dp_data, uint16_t dp_data_len)
+{
+    uint8_t frame[32] = {0};
+    uint16_t frame_len = 0;
+    
+    // 帧头
+    frame[frame_len++] = TUYA_PROTOCOL_HEADER1;
+    frame[frame_len++] = TUYA_PROTOCOL_HEADER2;
+    
+    // 版本
+    frame[frame_len++] = TUYA_PROTOCOL_VERSION;
+    
+    // 命令字
+    frame[frame_len++] = TUYA_CMD_DP_SEND;
+    
+    // 数据长度 (大端格式)
+    uint16_t data_len = 1 + 1 + 2 + dp_data_len; // dpid + type + len + data
+    frame[frame_len++] = (data_len >> 8) & 0xFF;
+    frame[frame_len++] = data_len & 0xFF;
+    
+    // DP ID
+    frame[frame_len++] = dp_id;
+    
+    // DP 数据类型
+    frame[frame_len++] = dp_type;
+    
+    // DP 数据长度 (大端格式)
+    frame[frame_len++] = (dp_data_len >> 8) & 0xFF;
+    frame[frame_len++] = dp_data_len & 0xFF;
+    
+    // DP 数据
+    for (uint16_t i = 0; i < dp_data_len; i++) {
+        frame[frame_len++] = dp_data[i];
+    }
+    
+    // 校验和
+    uint8_t checksum = calculate_checksum(frame, frame_len);
+    frame[frame_len++] = checksum;
+    
+    // 发送数据
+    OPERATE_RET ret = tal_uart_write(UART_MCU_PORT, frame, frame_len);
+    if (ret != OPRT_OK) {
+        PR_ERR("Send to MCU failed: %d", ret);
+        return ret;
+    }
+    
+    // 打印发送的数据用于调试
+    PR_DEBUG("Send to MCU [%d bytes]:", frame_len);
+    for (uint16_t i = 0; i < frame_len; i++) {
+        PR_DEBUG_RAW("%02X ", frame[i]);
+    }
+    PR_DEBUG_RAW("\n");
+    
+    return OPRT_OK;
+}
 
 /**
  * @brief user defined log output api, in this demo, it will use uart0 as log-tx
@@ -95,8 +208,88 @@ OPERATE_RET audio_dp_obj_proc(dp_obj_recv_t *dpobj)
         dp_obj_t *dp = dpobj->dps + index;
         PR_DEBUG("idx:%d dpid:%d type:%d ts:%u", index, dp->id, dp->type, dp->time_stamp);
 
+        // 处理所有可下发可上报的DP，发送到MCU
+        uint8_t dp_data[8] = {0};
+        uint16_t dp_data_len = 0;
+        uint8_t dp_type = 0;
+        bool send_to_mcu = true;
+
         switch (dp->id) {
-        case DPID_VOLUME: {
+        case 1: { // 净化器开关 - bool类型
+            dp_type = DP_TYPE_BOOL;
+            dp_data_len = 1;
+            dp_data[0] = dp->value.dp_bool ? 0x01 : 0x00;
+            PR_DEBUG("Switch: %s", dp->value.dp_bool ? "ON" : "OFF");
+            break;
+        }
+        case 3: { // 净化模式 - enum类型
+            dp_type = DP_TYPE_ENUM;
+            dp_data_len = 1;
+            dp_data[0] = (uint8_t)dp->value.dp_enum;
+            PR_DEBUG("Mode enum: %d -> 0x%02X", dp->value.dp_enum, dp_data[0]);
+            break;
+        }
+        case 6: { // 负离子 - bool类型
+            dp_type = DP_TYPE_BOOL;
+            dp_data_len = 1;
+            dp_data[0] = dp->value.dp_bool ? 0x01 : 0x00;
+            PR_DEBUG("Anion: %s", dp->value.dp_bool ? "ON" : "OFF");
+            break;
+        }
+        case 7: { // 童锁 - bool类型
+            dp_type = DP_TYPE_BOOL;
+            dp_data_len = 1;
+            dp_data[0] = dp->value.dp_bool ? 0x01 : 0x00;
+            PR_DEBUG("Child lock: %s", dp->value.dp_bool ? "ON" : "OFF");
+            break;
+        }
+        case 9: { // 杀菌灯 - bool类型
+            dp_type = DP_TYPE_BOOL;
+            dp_data_len = 1;
+            dp_data[0] = dp->value.dp_bool ? 0x01 : 0x00;
+            PR_DEBUG("UV: %s", dp->value.dp_bool ? "ON" : "OFF");
+            break;
+        }
+        case 18: { // 定时 - enum类型
+            dp_type = DP_TYPE_ENUM;
+            dp_data_len = 1;
+            dp_data[0] = (uint8_t)dp->value.dp_enum;
+            PR_DEBUG("Countdown enum: %d -> 0x%02X", dp->value.dp_enum, dp_data[0]);
+            break;
+        }
+        case 101: { // 四色灯白光亮度 - value类型
+            dp_type = DP_TYPE_VALUE;
+            dp_data_len = 4;
+            uint32_t value = (uint32_t)dp->value.dp_value;
+            dp_data[0] = (value >> 24) & 0xFF;
+            dp_data[1] = (value >> 16) & 0xFF;
+            dp_data[2] = (value >> 8) & 0xFF;
+            dp_data[3] = value & 0xFF;
+            PR_DEBUG("Bright value: %d", dp->value.dp_value);
+            break;
+        }
+        case 102: { // 灯光场景 - enum类型
+            dp_type = DP_TYPE_ENUM;
+            dp_data_len = 1;
+            dp_data[0] = (uint8_t)dp->value.dp_enum;
+            PR_DEBUG("Scene enum: %d -> 0x%02X", dp->value.dp_enum, dp_data[0]);
+            break;
+        }
+        case 103: { // 空气质量指示灯 - bool类型
+            dp_type = DP_TYPE_BOOL;
+            dp_data_len = 1;
+            dp_data[0] = dp->value.dp_bool ? 0x01 : 0x00;
+            PR_DEBUG("Indicator: %s", dp->value.dp_bool ? "ON" : "OFF");
+            break;
+        }
+        case 104: { // 四色灯开关 - bool类型
+            dp_type = DP_TYPE_BOOL;
+            dp_data_len = 1;
+            dp_data[0] = dp->value.dp_bool ? 0x01 : 0x00;
+            PR_DEBUG("LED Switch: %s", dp->value.dp_bool ? "ON" : "OFF");
+            break;
+        }
+        case DPID_VOLUME: { // 音量设置 - 保持原有逻辑，不发送到MCU
             uint8_t volume = dp->value.dp_value;
             PR_DEBUG("volume:%d", volume);
             ai_audio_set_volume(volume);
@@ -105,10 +298,36 @@ OPERATE_RET audio_dp_obj_proc(dp_obj_recv_t *dpobj)
             snprintf(volume_str, sizeof(volume_str), "%s%d", VOLUME, volume);
             app_display_send_msg(TY_DISPLAY_TP_NOTIFICATION, (uint8_t *)volume_str, strlen(volume_str));
 #endif
+            send_to_mcu = false; // 不发送到MCU，保持原有逻辑
+            break;
+        }
+        case 107: { // 激光灯模式 - enum类型
+            dp_type = DP_TYPE_ENUM;
+            dp_data_len = 1;
+            dp_data[0] = (uint8_t)dp->value.dp_enum;
+            PR_DEBUG("Laser light mode enum: %d -> 0x%02X", dp->value.dp_enum, dp_data[0]);
+            break;
+        }
+        case 108: { // 投影灯模式 - enum类型
+            dp_type = DP_TYPE_ENUM;
+            dp_data_len = 1;
+            dp_data[0] = (uint8_t)dp->value.dp_enum;
+            PR_DEBUG("Night light mode enum: %d -> 0x%02X", dp->value.dp_enum, dp_data[0]);
             break;
         }
         default:
+            send_to_mcu = false; // 不需要发送到MCU的DP
             break;
+        }
+
+        // 发送到MCU
+        if (send_to_mcu && dp_data_len > 0) {
+            OPERATE_RET ret = send_tuya_protocol_to_mcu(dp->id, dp_type, dp_data, dp_data_len);
+            if (ret != OPRT_OK) {
+                PR_ERR("Failed to send DP %d to MCU: %d", dp->id, ret);
+            } else {
+                PR_INFO("Successfully sent DP %d to MCU", dp->id);
+            }
         }
     }
 
@@ -323,6 +542,14 @@ void user_main(void)
     ret = board_register_hardware();
     if (ret != OPRT_OK) {
         PR_ERR("board_register_hardware failed");
+    }
+
+    // 初始化MCU通信串口
+    ret = mcu_uart_init();
+    if (ret != OPRT_OK) {
+        PR_ERR("mcu_uart_init failed: %d", ret);
+    } else {
+        PR_INFO("MCU UART communication initialized successfully");
     }
 
     ret = app_chat_bot_init();
