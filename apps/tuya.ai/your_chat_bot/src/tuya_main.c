@@ -17,6 +17,7 @@
 #include "tuya_cloud_types.h"
 
 #include <assert.h>
+#include <string.h>
 #include "cJSON.h"
 #include "tal_api.h"
 #include "tuya_config.h"
@@ -64,7 +65,8 @@ tuya_iot_client_t ai_client;
 // 涂鸦串口协议定义
 #define TUYA_PROTOCOL_HEADER1 0x55
 #define TUYA_PROTOCOL_HEADER2 0xAA
-#define TUYA_PROTOCOL_VERSION 0x00
+#define TUYA_PROTOCOL_VERSION_SEND 0x00
+#define TUYA_PROTOCOL_VERSION_RECV 0x03
 #define TUYA_CMD_DP_SEND      0x06
 #define TUYA_CMD_DP_REPORT    0x07
 
@@ -72,6 +74,15 @@ tuya_iot_client_t ai_client;
 #define DP_TYPE_BOOL  0x01
 #define DP_TYPE_VALUE 0x02
 #define DP_TYPE_ENUM  0x04
+
+// 串口接收缓冲区和状态
+static uint8_t uart_rx_buffer[UART_BUFFER_SIZE];
+static uint16_t uart_rx_index = 0;
+static bool uart_frame_receiving = false;
+static uint16_t expected_frame_length = 0;
+
+// 串口接收任务句柄
+static THREAD_HANDLE uart_rx_thread = NULL;
 
 static uint8_t _need_reset = 0;
 
@@ -113,6 +124,154 @@ static uint8_t calculate_checksum(const uint8_t *data, uint16_t len)
 
 
 /**
+ * @brief 解析从MCU接收到的DP数据并上传到云端
+ */
+static OPERATE_RET parse_and_upload_mcu_dp(const uint8_t *frame_data, uint16_t data_len)
+{
+    if (data_len < 4) { // 至少需要 dpid + type + len
+        PR_ERR("DP data too short: %d", data_len);
+        return OPRT_INVALID_PARM;
+    }
+
+    uint16_t offset = 0;
+    tuya_iot_client_t *client = tuya_iot_client_get();
+    
+    if (!client || !client->is_activated) {
+        PR_WARN("Client not activated, skip DP upload");
+        return OPRT_COM_ERROR;
+    }
+
+    while (offset < data_len) {
+        if (offset + 4 > data_len) {
+            PR_ERR("Invalid DP frame at offset %d", offset);
+            break;
+        }
+
+        uint8_t dp_id = frame_data[offset++];
+        uint8_t dp_type = frame_data[offset++];
+        uint16_t dp_len = (frame_data[offset] << 8) | frame_data[offset + 1];
+        offset += 2;
+
+        if (offset + dp_len > data_len) {
+            PR_ERR("DP data length mismatch: expected %d, available %d", dp_len, data_len - offset);
+            break;
+        }
+
+        dp_obj_t dp_obj = {0};
+        dp_obj.id = dp_id;
+
+        bool valid_dp = true;
+
+        switch (dp_type) {
+        case DP_TYPE_BOOL:
+            if (dp_len != 1) {
+                PR_ERR("Invalid bool DP length: %d", dp_len);
+                valid_dp = false;
+                break;
+            }
+            dp_obj.type = PROP_BOOL;
+            dp_obj.value.dp_bool = (frame_data[offset] != 0);
+            PR_DEBUG("Received DP %d (BOOL): %s", dp_id, dp_obj.value.dp_bool ? "true" : "false");
+            break;
+
+        case DP_TYPE_VALUE:
+            if (dp_len != 4) {
+                PR_ERR("Invalid value DP length: %d", dp_len);
+                valid_dp = false;
+                break;
+            }
+            dp_obj.type = PROP_VALUE;
+            dp_obj.value.dp_value = (frame_data[offset] << 24) | 
+                                   (frame_data[offset + 1] << 16) |
+                                   (frame_data[offset + 2] << 8) |
+                                   frame_data[offset + 3];
+            PR_DEBUG("Received DP %d (VALUE): %d", dp_id, dp_obj.value.dp_value);
+            break;
+
+        case DP_TYPE_ENUM:
+            if (dp_len != 1) {
+                PR_ERR("Invalid enum DP length: %d", dp_len);
+                valid_dp = false;
+                break;
+            }
+            dp_obj.type = PROP_ENUM;
+            dp_obj.value.dp_enum = frame_data[offset];
+            PR_DEBUG("Received DP %d (ENUM): %d", dp_id, dp_obj.value.dp_enum);
+            break;
+
+        default:
+            PR_WARN("Unsupported DP type: %d", dp_type);
+            valid_dp = false;
+            break;
+        }
+
+        if (valid_dp) {
+            // 上传DP到云端
+            OPERATE_RET ret = tuya_iot_dp_obj_report(client, client->activate.devid, &dp_obj, 1, 0);
+            if (ret != OPRT_OK) {
+                PR_ERR("Failed to upload DP %d: %d", dp_id, ret);
+            } else {
+                PR_INFO("Successfully uploaded DP %d to cloud", dp_id);
+            }
+        }
+
+        offset += dp_len;
+    }
+
+    return OPRT_OK;
+}
+
+/**
+ * @brief 处理接收到的完整涂鸦协议帧
+ */
+static OPERATE_RET process_tuya_frame(const uint8_t *frame, uint16_t frame_len)
+{
+    if (frame_len < 7) { // 最小帧长度：header(2) + version(1) + cmd(1) + len(2) + checksum(1)
+        PR_ERR("Frame too short: %d", frame_len);
+        return OPRT_INVALID_PARM;
+    }
+
+    // 验证帧头
+    if (frame[0] != TUYA_PROTOCOL_HEADER1 || frame[1] != TUYA_PROTOCOL_HEADER2) {
+        PR_ERR("Invalid frame header: %02X %02X", frame[0], frame[1]);
+        return OPRT_INVALID_PARM;
+    }
+
+    uint8_t version = frame[2];
+    uint8_t cmd = frame[3];
+    uint16_t data_len = (frame[4] << 8) | frame[5];
+    
+    // 验证数据长度
+    if (frame_len != 6 + data_len + 1) { // header + version + cmd + len + data + checksum
+        PR_ERR("Frame length mismatch: expected %d, got %d", 6 + data_len + 1, frame_len);
+        return OPRT_INVALID_PARM;
+    }
+
+    // 验证校验和
+    uint8_t calculated_checksum = calculate_checksum(frame, frame_len - 1);
+    if (calculated_checksum != frame[frame_len - 1]) {
+        PR_ERR("Checksum mismatch: calculated %02X, received %02X", 
+               calculated_checksum, frame[frame_len - 1]);
+        return OPRT_INVALID_PARM;
+    }
+
+    // 打印接收到的完整帧用于调试
+    PR_DEBUG("Received valid frame [%d bytes]:", frame_len);
+    for (uint16_t i = 0; i < frame_len; i++) {
+        PR_DEBUG_RAW("%02X ", frame[i]);
+    }
+    PR_DEBUG_RAW("\n");
+
+    // 处理MCU上报的DP数据
+    if (version == TUYA_PROTOCOL_VERSION_RECV && cmd == TUYA_CMD_DP_REPORT && data_len > 0) {
+        return parse_and_upload_mcu_dp(&frame[6], data_len);
+    } else {
+        PR_DEBUG("Ignore frame: version=%02X, cmd=%02X", version, cmd);
+        return OPRT_OK;
+    }
+}
+
+/**
  * @brief 发送涂鸦协议数据到MCU
  */
 static OPERATE_RET send_tuya_protocol_to_mcu(uint8_t dp_id, uint8_t dp_type, const uint8_t *dp_data, uint16_t dp_data_len)
@@ -125,7 +284,7 @@ static OPERATE_RET send_tuya_protocol_to_mcu(uint8_t dp_id, uint8_t dp_type, con
     frame[frame_len++] = TUYA_PROTOCOL_HEADER2;
     
     // 版本
-    frame[frame_len++] = TUYA_PROTOCOL_VERSION;
+    frame[frame_len++] = TUYA_PROTOCOL_VERSION_SEND;
     
     // 命令字
     frame[frame_len++] = TUYA_CMD_DP_SEND;
@@ -168,6 +327,109 @@ static OPERATE_RET send_tuya_protocol_to_mcu(uint8_t dp_id, uint8_t dp_type, con
     }
     PR_DEBUG_RAW("\n");
     
+    return OPRT_OK;
+}
+
+/**
+ * @brief 串口接收任务，持续监听MCU发送的数据
+ */
+static void uart_rx_task(void *arg)
+{
+    uint8_t byte;
+    int read_len;
+    
+    PR_INFO("UART RX task started");
+    
+    while (1) {
+        // 尝试读取一个字节
+        read_len = tal_uart_read(UART_MCU_PORT, &byte, 1);
+        
+        if (read_len > 0) {
+            // 如果还没有开始接收帧，检查帧头
+            if (!uart_frame_receiving) {
+                if (uart_rx_index == 0) {
+                    if (byte == TUYA_PROTOCOL_HEADER1) {
+                        uart_rx_buffer[uart_rx_index++] = byte;
+                    } else {
+                        // 不是帧头第一字节，重置
+                        uart_rx_index = 0;
+                    }
+                } else if (uart_rx_index == 1) {
+                    if (byte == TUYA_PROTOCOL_HEADER2) {
+                        uart_rx_buffer[uart_rx_index++] = byte;
+                    } else {
+                        // 不是帧头第二字节，重置
+                        uart_rx_index = 0;
+                        if (byte == TUYA_PROTOCOL_HEADER1) {
+                            uart_rx_buffer[uart_rx_index++] = byte;
+                        }
+                    }
+                } else if (uart_rx_index < 6) {
+                    // 接收版本号、命令字、数据长度
+                    uart_rx_buffer[uart_rx_index++] = byte;
+                    
+                    if (uart_rx_index == 6) {
+                        // 已接收到数据长度，计算完整帧长度
+                        uint16_t data_len = (uart_rx_buffer[4] << 8) | uart_rx_buffer[5];
+                        expected_frame_length = 6 + data_len + 1; // header + version + cmd + len + data + checksum
+                        
+                        if (expected_frame_length > UART_BUFFER_SIZE) {
+                            PR_ERR("Frame too large: %d bytes, max %d", expected_frame_length, UART_BUFFER_SIZE);
+                            uart_rx_index = 0;
+                            uart_frame_receiving = false;
+                            continue;
+                        }
+                        
+                        uart_frame_receiving = true;
+                        PR_DEBUG("Start receiving frame, expected length: %d", expected_frame_length);
+                    }
+                }
+            } else {
+                // 正在接收帧数据
+                uart_rx_buffer[uart_rx_index++] = byte;
+                
+                // 检查是否接收完整帧
+                if (uart_rx_index >= expected_frame_length) {
+                    PR_DEBUG("Frame complete, processing...");
+                    
+                    // 处理完整的帧
+                    process_tuya_frame(uart_rx_buffer, uart_rx_index);
+                    
+                    // 重置接收状态
+                    uart_rx_index = 0;
+                    uart_frame_receiving = false;
+                    expected_frame_length = 0;
+                }
+            }
+            
+            // 防止缓冲区溢出
+            if (uart_rx_index >= UART_BUFFER_SIZE) {
+                PR_ERR("UART RX buffer overflow, reset");
+                uart_rx_index = 0;
+                uart_frame_receiving = false;
+                expected_frame_length = 0;
+            }
+        } else {
+            // 没有数据，短暂延时避免占用过多CPU
+            tal_system_sleep(10); // 10ms
+        }
+    }
+}
+
+/**
+ * @brief 启动串口接收任务
+ */
+static OPERATE_RET start_uart_rx_task(void)
+{
+    THREAD_CFG_T thrd_param = {2048, 4, "uart_rx_task"};
+    
+    OPERATE_RET ret = tal_thread_create_and_start(&uart_rx_thread, NULL, NULL, uart_rx_task, NULL, &thrd_param);
+    if (ret != OPRT_OK) {
+        PR_ERR("Failed to create UART RX task: %d", ret);
+        return ret;
+    }
+    
+    PR_INFO("UART RX task created successfully");
     return OPRT_OK;
 }
 
@@ -550,6 +812,14 @@ void user_main(void)
         PR_ERR("mcu_uart_init failed: %d", ret);
     } else {
         PR_INFO("MCU UART communication initialized successfully");
+        
+        // 启动串口接收任务
+        ret = start_uart_rx_task();
+        if (ret != OPRT_OK) {
+            PR_ERR("start_uart_rx_task failed: %d", ret);
+        } else {
+            PR_INFO("UART RX task started successfully");
+        }
     }
 
     ret = app_chat_bot_init();
